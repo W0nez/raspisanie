@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Расписание</string>
+    <string name="w_now_desc">Какая пара сейчас и что дальше</string>
+    <string name="w_today_desc">Все пары на сегодня</string>
+    <string name="w_tomorrow_desc">Все пары на завтра</string>
+</resources>

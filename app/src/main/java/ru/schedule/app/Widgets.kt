@@ -1,0 +1,201 @@
+package ru.schedule.app
+
+import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.glance.GlanceId
+import androidx.glance.GlanceModifier
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.action.actionStartActivity
+import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.lazy.LazyColumn
+import androidx.glance.appwidget.lazy.items
+import androidx.glance.appwidget.provideContent
+import androidx.glance.background
+import androidx.glance.layout.Alignment
+import androidx.glance.layout.Column
+import androidx.glance.layout.Row
+import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxSize
+import androidx.glance.layout.fillMaxWidth
+import androidx.glance.layout.height
+import androidx.glance.layout.padding
+import androidx.glance.layout.width
+import androidx.glance.text.FontWeight
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
+import java.time.Duration
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+data class WRow(val time: String, val title: String, val sub: String, val hw: String, val current: Boolean)
+data class WContent(val header: String, val hint: String?, val rows: List<WRow>, val empty: String?)
+
+const val MODE_NOW = 0
+const val MODE_TODAY = 1
+const val MODE_TOMORROW = 2
+
+private val DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, d MMM", RU)
+
+private fun fmtMin(m: Long): String = if (m >= 60) "${m / 60} ч ${m % 60} мин" else "$m мин"
+
+fun buildContent(c: Context, mode: Int, look: WidgetLook): WContent {
+    val sub = Prefs.app(c).subgroup
+    val all = Store.lessons(c).filter { it.visible(sub) }
+    if (all.isEmpty()) {
+        return WContent("Расписание", null, emptyList(), "Загрузите файл .xlsx в приложении")
+    }
+    val now = LocalDateTime.now()
+    val today = now.toLocalDate()
+
+    fun day(d: LocalDate) = all.filter { it.date == d }
+    fun row(l: Lesson, cur: Boolean): WRow {
+        val sb = listOfNotNull(
+            l.room.ifBlank { null },
+            l.note.ifBlank { null },
+            l.kind.ifBlank { null },
+            if (look.teacher) l.teacher.ifBlank { null } else null,
+        ).joinToString(" · ")
+        val hw = if (look.homework) Store.homework(c, l) else ""
+        return WRow("${l.num}. ${l.start}–${l.end}", l.subject, sb, hw, cur)
+    }
+
+    if (mode == MODE_TODAY || mode == MODE_TOMORROW) {
+        val d = if (mode == MODE_TODAY) today else today.plusDays(1)
+        val title = (if (mode == MODE_TODAY) "Сегодня" else "Завтра") + " · " + d.format(DAY_FMT)
+        val ls = day(d)
+        if (ls.isEmpty()) return WContent(title, null, emptyList(), "Пар нет")
+        return WContent(title, null, ls.map { row(it, mode == MODE_TODAY && now >= it.startDt && now < it.endDt) }, null)
+    }
+
+    // MODE_NOW
+    val todays = day(today)
+    val cur = todays.firstOrNull { now >= it.startDt && now < it.endDt }
+    if (cur != null) {
+        val rest = todays.filter { it.startDt >= cur.endDt }.take(3)
+        return WContent("Сейчас идёт", "до ${cur.end}", listOf(row(cur, true)) + rest.map { row(it, false) }, null)
+    }
+    val next = todays.firstOrNull { it.startDt > now }
+    if (next != null) {
+        val mins = Duration.between(now, next.startDt).toMinutes()
+        val list = todays.filter { it.startDt >= next.startDt }.take(4)
+        return WContent(
+            "Дальше", "начало в ${next.start} · через ${fmtMin(mins)}",
+            list.mapIndexed { i, l -> row(l, i == 0) }, null,
+        )
+    }
+    val nd = all.filter { it.date > today }.minOfOrNull { it.date }
+        ?: return WContent("На сегодня всё", null, emptyList(), "Ближайших пар нет")
+    val label = if (nd == today.plusDays(1)) "Завтра" else nd.format(DAY_FMT)
+    return WContent("На сегодня всё", "Дальше: $label", day(nd).take(3).map { row(it, false) }, null)
+}
+
+@Composable
+fun WidgetBody(look: WidgetLook, c: WContent, lazy: Boolean) {
+    val bg = Color(look.bg).copy(alpha = look.alpha / 100f)
+    val text = ColorProvider(Color(look.text))
+    val acc = ColorProvider(Color(look.accent))
+    val s = look.scale
+
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .background(ColorProvider(bg))
+            .cornerRadius(look.radius.dp)
+            .padding(12.dp)
+            .clickable(actionStartActivity<MainActivity>()),
+    ) {
+        Text(
+            text = c.header,
+            style = TextStyle(color = acc, fontSize = (14 * s).sp, fontWeight = FontWeight.Bold),
+            maxLines = 1,
+        )
+        if (c.hint != null) {
+            Text(text = c.hint, style = TextStyle(color = text, fontSize = (11 * s).sp), maxLines = 1)
+        }
+        Spacer(GlanceModifier.height(6.dp))
+        if (c.empty != null) {
+            Text(text = c.empty, style = TextStyle(color = text, fontSize = (13 * s).sp))
+        } else if (lazy) {
+            LazyColumn {
+                items(c.rows) { r -> WidgetRow(look, r) }
+            }
+        } else {
+            c.rows.forEach { r -> WidgetRow(look, r) }
+        }
+    }
+}
+
+@Composable
+private fun WidgetRow(look: WidgetLook, r: WRow) {
+    val s = look.scale
+    val base = ColorProvider(Color(look.text))
+    val acc = ColorProvider(Color(look.accent))
+    val main = if (r.current) acc else base
+    Column(modifier = GlanceModifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Row(verticalAlignment = Alignment.Vertical.CenterVertically, modifier = GlanceModifier.fillMaxWidth()) {
+            Text(
+                text = r.time,
+                style = TextStyle(color = main, fontSize = (11 * s).sp),
+                modifier = GlanceModifier.width((88 * s).dp),
+                maxLines = 1,
+            )
+            Text(
+                text = r.title,
+                style = TextStyle(color = main, fontSize = (13 * s).sp, fontWeight = FontWeight.Bold),
+                modifier = GlanceModifier.defaultWeight(),
+                maxLines = 1,
+            )
+        }
+        if (r.sub.isNotBlank()) {
+            Text(text = r.sub, style = TextStyle(color = base, fontSize = (11 * s).sp), maxLines = 1)
+        }
+        if (r.hw.isNotBlank()) {
+            Text(text = "ДЗ: ${r.hw}", style = TextStyle(color = acc, fontSize = (11 * s).sp), maxLines = 2)
+        }
+    }
+}
+
+abstract class BaseWidget(private val mode: Int, private val lazy: Boolean) : GlanceAppWidget() {
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val wid = GlanceAppWidgetManager(context).getAppWidgetId(id)
+        val look = Prefs.widget(context, wid)
+        val content = buildContent(context, mode, look)
+        provideContent { WidgetBody(look, content, lazy) }
+    }
+}
+
+class NowWidget : BaseWidget(MODE_NOW, false)
+class TodayWidget : BaseWidget(MODE_TODAY, true)
+class TomorrowWidget : BaseWidget(MODE_TOMORROW, true)
+
+abstract class BaseReceiver : GlanceAppWidgetReceiver() {
+    override fun onUpdate(context: Context, appWidgetManager: android.appwidget.AppWidgetManager, appWidgetIds: IntArray) {
+        super.onUpdate(context, appWidgetManager, appWidgetIds)
+        Refresh.scheduleNext(context)
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        appWidgetIds.forEach { Prefs.deleteWidget(context, it) }
+    }
+}
+
+class NowReceiver : BaseReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = NowWidget()
+}
+
+class TodayReceiver : BaseReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = TodayWidget()
+}
+
+class TomorrowReceiver : BaseReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = TomorrowWidget()
+}
