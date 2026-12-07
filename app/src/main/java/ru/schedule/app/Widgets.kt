@@ -37,7 +37,10 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
-data class WRow(val time: String, val title: String, val sub: String, val hw: String, val current: Boolean)
+data class WRow(
+    val time: String, val title: String, val sub: String, val hw: String, val current: Boolean,
+    val tagLabel: String = "", val tagColor: Int = 0, val loud: Boolean = false,
+)
 data class WContent(val header: String, val hint: String?, val rows: List<WRow>, val empty: String?)
 
 const val MODE_NOW = 0
@@ -50,6 +53,7 @@ private fun fmtMin(m: Long): String = if (m >= 60) "${m / 60} ч ${m % 60} ми�
 
 fun buildContent(c: Context, mode: Int, look: WidgetLook): WContent {
     val sub = Prefs.app(c).subgroup
+    val ptag = Prefs.app(c).showPracticeTag
     val all = Store.lessons(c).filter { it.visible(sub) }
     if (all.isEmpty()) {
         return WContent("Расписание", null, emptyList(), "Загрузите файл .xlsx в приложении")
@@ -66,12 +70,16 @@ fun buildContent(c: Context, mode: Int, look: WidgetLook): WContent {
             if (look.teacher) l.teacher.ifBlank { null } else null,
         ).joinToString(" · ")
         val hw = if (look.homework) Store.homework(c, l) else ""
-        return WRow("${l.num}. ${l.start}–${l.end}", l.subject, sb, hw, cur)
+        val t = l.tag
+        val label = if (t == Tag.NORMAL || (t == Tag.PRACTICE && !ptag)) "" else t.label
+        return WRow("${l.num}. ${l.start}–${l.end}", l.subject, sb, hw, cur, label, t.color, t.loud)
     }
 
     if (mode == MODE_TODAY || mode == MODE_TOMORROW) {
         val d = if (mode == MODE_TODAY) today else today.plusDays(1)
-        val title = (if (mode == MODE_TODAY) "Сегодня" else "Завтра") + " · " + d.format(DAY_FMT)
+        val inSession = Store.sessions(c).any { !d.isBefore(it.start) && !d.isAfter(it.end) }
+        val title = (if (mode == MODE_TODAY) "Сегодня" else "Завтра") + " · " + d.format(DAY_FMT) +
+            (if (inSession) " · сессия" else "")
         val ls = day(d)
         if (ls.isEmpty()) return WContent(title, null, emptyList(), "Пар нет")
         return WContent(title, null, ls.map { row(it, mode == MODE_TODAY && now >= it.startDt && now < it.endDt) }, null)
@@ -141,7 +149,13 @@ private fun WidgetRow(look: WidgetLook, r: WRow) {
     val s = look.scale
     val base = ColorProvider(Color(look.text))
     val acc = ColorProvider(Color(look.accent))
-    val main = if (r.current) acc else base
+    val tagC = ColorProvider(Color(r.tagColor))
+    val hasTag = r.tagLabel.isNotEmpty()
+    val main = when {
+        r.current -> acc
+        r.loud && hasTag -> tagC
+        else -> base
+    }
     Column(modifier = GlanceModifier.fillMaxWidth().padding(vertical = 3.dp)) {
         Row(verticalAlignment = Alignment.Vertical.CenterVertically, modifier = GlanceModifier.fillMaxWidth()) {
             Text(
@@ -157,8 +171,24 @@ private fun WidgetRow(look: WidgetLook, r: WRow) {
                 maxLines = 1,
             )
         }
-        if (r.sub.isNotBlank()) {
-            Text(text = r.sub, style = TextStyle(color = base, fontSize = (11 * s).sp), maxLines = 1)
+        if (hasTag || r.sub.isNotBlank()) {
+            Row(modifier = GlanceModifier.fillMaxWidth()) {
+                if (hasTag) {
+                    Text(
+                        text = r.tagLabel + if (r.sub.isNotBlank()) "  " else "",
+                        style = TextStyle(color = tagC, fontSize = (10 * s).sp, fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                    )
+                }
+                if (r.sub.isNotBlank()) {
+                    Text(
+                        text = r.sub,
+                        style = TextStyle(color = base, fontSize = (11 * s).sp),
+                        modifier = GlanceModifier.defaultWeight(),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
         if (r.hw.isNotBlank()) {
             Text(text = "ДЗ: ${r.hw}", style = TextStyle(color = acc, fontSize = (11 * s).sp), maxLines = 2)
