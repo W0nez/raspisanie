@@ -1,12 +1,14 @@
 package ru.schedule.app
 
 import android.content.Context
+import android.content.Intent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.LocalContext
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetManager
@@ -103,6 +105,7 @@ fun WidgetBody(look: WidgetLook, c: WContent, lazy: Boolean) {
     val text = ColorProvider(Color(look.text))
     val acc = ColorProvider(Color(look.accent))
     val s = look.scale
+    val ctx = LocalContext.current
 
     Column(
         modifier = GlanceModifier
@@ -110,7 +113,7 @@ fun WidgetBody(look: WidgetLook, c: WContent, lazy: Boolean) {
             .background(ColorProvider(bg))
             .cornerRadius(look.radius.dp)
             .padding(12.dp)
-            .clickable(actionStartActivity<MainActivity>()),
+            .clickable(actionStartActivity(Intent(ctx, MainActivity::class.java))),
     ) {
         Text(
             text = c.header,
