@@ -7,6 +7,16 @@ import java.util.Locale
 
 val RU: Locale = Locale.forLanguageTag("ru")
 
+enum class Tag(val label: String, val color: Int, val loud: Boolean) {
+    NORMAL("", 0, false),
+    PRACTICE("ПРАКТИКА", 0xFF66BB6A.toInt(), false),
+    CREDIT("ЗАЧЁТ", 0xFF42A5F5.toInt(), true),
+    DIFF("ДИФ. ЗАЧЁТ", 0xFFFFA726.toInt(), true),
+    EXAM("ЭКЗАМЕН", 0xFFEF5350.toInt(), true),
+}
+
+data class SessionPeriod(val start: LocalDate, val end: LocalDate, val title: String)
+
 data class Lesson(
     val date: LocalDate,
     val num: Int,
@@ -17,8 +27,23 @@ data class Lesson(
     val teacher: String,
     val room: String,
     val note: String,
+    val id: String = "",     // пусто у пар из файла; "u|..." у добавленных вручную
+    val mark: String = "",   // ручная метка типа ("" = определить автоматически)
 ) {
-    val key: String get() = "$date|$num"
+    val key: String get() = id.ifEmpty { "$date|$num" }
+
+    val tag: Tag
+        get() {
+            if (mark.isNotEmpty()) return Tag.values().firstOrNull { it.name == mark } ?: Tag.NORMAL
+            val u = "$subject $kind".uppercase(RU).replace('Ё', 'Е')
+            return when {
+                u.contains("ЭКЗАМЕН") || u.contains("ЭКЗ.") -> Tag.EXAM
+                u.contains("ДИФ") && u.contains("ЗАЧ") -> Tag.DIFF
+                u.contains("ЗАЧЕТ") -> Tag.CREDIT
+                u.contains("ПРАКТИК") -> Tag.PRACTICE
+                else -> Tag.NORMAL
+            }
+        }
     val startDt: LocalDateTime get() = LocalDateTime.of(date, start)
     val endDt: LocalDateTime get() = LocalDateTime.of(date, end)
 }
@@ -43,6 +68,7 @@ data class AppLook(
     val gradient: Boolean = true,
     val showTeacher: Boolean = true,
     val subgroup: Int = 0,
+    val showPracticeTag: Boolean = true,
 )
 
 data class WidgetLook(
