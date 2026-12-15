@@ -52,16 +52,18 @@ private val DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, d MMM
 private fun fmtMin(m: Long): String = if (m >= 60) "${m / 60} ч ${m % 60} мин" else "$m мин"
 
 fun buildContent(c: Context, mode: Int, look: WidgetLook): WContent {
-    val sub = Prefs.app(c).subgroup
-    val ptag = Prefs.app(c).showPracticeTag
-    val all = Store.lessons(c).filter { it.visible(sub) }
+    val app = Prefs.app(c)
+    val ptag = app.showPracticeTag
+    val all = Store.lessons(c).filter { it.visible(app.subgroup) && !it.isStudy }
     if (all.isEmpty()) {
         return WContent("Расписание", null, emptyList(), "Загрузите файл .xlsx в приложении")
     }
+    val sessions = Store.sessions(c)
     val now = LocalDateTime.now()
     val today = now.toLocalDate()
 
     fun day(d: LocalDate) = all.filter { it.date == d }
+
     fun row(l: Lesson, cur: Boolean): WRow {
         val sb = listOfNotNull(
             l.room.ifBlank { null },
@@ -69,30 +71,40 @@ fun buildContent(c: Context, mode: Int, look: WidgetLook): WContent {
             l.kind.ifBlank { null },
             if (look.teacher) l.teacher.ifBlank { null } else null,
         ).joinToString(" · ")
-        val hw = if (look.homework) Store.homework(c, l) else ""
+        val n = Store.attachmentCount(c, l)
+        val hwDone = Store.hwMeta(c, l).done
+        val hwText = if (look.homework && !hwDone) (Store.homework(c, l) + if (n > 0) " 📎$n" else "").trim() else ""
         val t = l.tag
         val label = if (t == Tag.NORMAL || (t == Tag.PRACTICE && !ptag)) "" else t.label
-        return WRow("${l.num}. ${l.start}–${l.end}", l.subject, sb, hw, cur, label, t.color, t.loud)
+        val prefix = if (l.num > 0) "${l.num}. " else ""
+        return WRow(
+            "$prefix${l.start}–${l.end}", l.subject, sb, hwText, cur,
+            label, t.color, t.loud || (t == Tag.PRACTICE && ptag),
+        )
     }
 
-    if (mode == MODE_TODAY || mode == MODE_TOMORROW) {
-        val d = if (mode == MODE_TODAY) today else today.plusDays(1)
-        val inSession = Store.sessions(c).any { !d.isBefore(it.start) && !d.isAfter(it.end) }
-        val title = (if (mode == MODE_TODAY) "Сегодня" else "Завтра") + " · " + d.format(DAY_FMT) +
-            (if (inSession) " · сессия" else "")
+    fun list(d: LocalDate, label: String): WContent {
+        val inSession = sessions.any { !d.isBefore(it.start) && !d.isAfter(it.end) }
+        val title = label + " · " + d.format(DAY_FMT) + (if (inSession) " · сессия" else "")
         val ls = day(d)
         if (ls.isEmpty()) return WContent(title, null, emptyList(), "Пар нет")
-        return WContent(title, null, ls.map { row(it, mode == MODE_TODAY && now >= it.startDt && now < it.endDt) }, null)
+        return WContent(title, null, ls.map { row(it, d == today && now >= it.startDt && now < it.endDt) }, null)
     }
 
-    // MODE_NOW
     val todays = day(today)
     val cur = todays.firstOrNull { now >= it.startDt && now < it.endDt }
+    val next = todays.firstOrNull { it.startDt > now }
+    // Вечером (по умолчанию с 20:00), когда на сегодня всё закончилось, показываем завтрашний день
+    val rolled = app.rollover && now.hour >= app.rolloverHour && cur == null && next == null
+
+    if (mode == MODE_TOMORROW) return list(today.plusDays(1), "Завтра")
+    if (mode == MODE_TODAY) return if (rolled) list(today.plusDays(1), "Завтра") else list(today, "Сегодня")
+
+    // MODE_NOW
     if (cur != null) {
         val rest = todays.filter { it.startDt >= cur.endDt }.take(3)
         return WContent("Сейчас идёт", "до ${cur.end}", listOf(row(cur, true)) + rest.map { row(it, false) }, null)
     }
-    val next = todays.firstOrNull { it.startDt > now }
     if (next != null) {
         val mins = Duration.between(now, next.startDt).toMinutes()
         val list = todays.filter { it.startDt >= next.startDt }.take(4)
@@ -101,10 +113,10 @@ fun buildContent(c: Context, mode: Int, look: WidgetLook): WContent {
             list.mapIndexed { i, l -> row(l, i == 0) }, null,
         )
     }
-    val nd = all.filter { it.date > today }.minOfOrNull { it.date }
-        ?: return WContent("На сегодня всё", null, emptyList(), "Ближайших пар нет")
-    val label = if (nd == today.plusDays(1)) "Завтра" else nd.format(DAY_FMT)
-    return WContent("На сегодня всё", "Дальше: $label", day(nd).take(3).map { row(it, false) }, null)
+    if (rolled) return list(today.plusDays(1), "Завтра")
+    if (todays.isEmpty()) return WContent("Сегодня", null, emptyList(), "Пар нет")
+    val hint = if (app.rollover) "Расписание на завтра — после %02d:00".format(app.rolloverHour) else null
+    return WContent("На сегодня всё", hint, emptyList(), "Пары закончились")
 }
 
 @Composable

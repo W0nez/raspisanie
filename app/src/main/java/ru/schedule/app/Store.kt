@@ -1,11 +1,15 @@
 package ru.schedule.app
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalTime
+import java.util.UUID
 
 internal class Edit(val deleted: Boolean, val lesson: Lesson?)
 
@@ -115,6 +119,7 @@ object Store {
         impFile(c).writeText(a.toString())
         imp = all
         eff = null
+        addToDir(c, new.map { DirEntry(it.subject, it.teacher) })
     }
 
     fun newId(): String = "u|${System.currentTimeMillis()}"
@@ -123,6 +128,7 @@ object Store {
         val m = LinkedHashMap(edits(c))
         m[l.key] = Edit(false, l.copy(id = l.key))
         writeEdits(c, m)
+        addToDir(c, listOf(DirEntry(l.subject, l.teacher)))
     }
 
     fun deleteLesson(c: Context, l: Lesson) {
@@ -158,6 +164,175 @@ object Store {
         e.apply()
     }
 
+
+    // ---- справочник «предмет — преподаватель» ----
+    private fun dirPrefs(c: Context) = c.getSharedPreferences("dir", Context.MODE_PRIVATE)
+
+    private fun persistedDir(c: Context): MutableSet<DirEntry> {
+        val out = LinkedHashSet<DirEntry>()
+        try {
+            val a = JSONArray(dirPrefs(c).getString("list", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                out.add(DirEntry(o.getString("s"), o.getString("t")))
+            }
+        } catch (e: Exception) {
+        }
+        return out
+    }
+
+    private fun addToDir(c: Context, entries: Collection<DirEntry>) {
+        val set = persistedDir(c)
+        var changed = false
+        for (e in entries) {
+            if (e.subject.isNotBlank() && e.teacher.isNotBlank() && set.add(e)) changed = true
+        }
+        if (!changed) return
+        val a = JSONArray()
+        set.forEach { a.put(JSONObject().put("s", it.subject).put("t", it.teacher)) }
+        dirPrefs(c).edit().putString("list", a.toString()).apply()
+    }
+
+    /** Все известные пары «предмет — преподаватель»: из расписания и из всего, что вы когда-либо вводили. */
+    fun directory(c: Context): List<DirEntry> {
+        val set = LinkedHashSet<DirEntry>(persistedDir(c))
+        val ls = lessons(c)
+        for (l in ls) {
+            if (!l.isStudy && l.subject.isNotBlank() && l.teacher.isNotBlank()) set.add(DirEntry(l.subject, l.teacher))
+        }
+        val withTeacher = set.map { it.subject }.toSet()
+        ls.filter { !it.isStudy }.map { it.subject }.filter { it.isNotBlank() && it !in withTeacher }.distinct()
+            .forEach { set.add(DirEntry(it, "")) }
+        return set.sortedWith(compareBy({ it.subject.lowercase(RU) }, { it.teacher }))
+    }
+
+    fun teachersFor(c: Context, subject: String): List<String> =
+        directory(c).filter { it.subject.equals(subject.trim(), ignoreCase = true) && it.teacher.isNotBlank() }
+            .map { it.teacher }
+
+    // ---- вложения к домашнему заданию ----
+    private const val MAX_ATT = 25L * 1024 * 1024
+
+    private fun attPrefs(c: Context) = c.getSharedPreferences("hwfiles", Context.MODE_PRIVATE)
+
+    fun attachments(c: Context, l: Lesson): List<Att> = try {
+        val a = JSONArray(attPrefs(c).getString(l.key, "[]"))
+        (0 until a.length()).map {
+            val o = a.getJSONObject(it)
+            Att(o.getString("id"), o.getString("name"), o.optString("mime"), o.optLong("size"))
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    fun attachmentCount(c: Context, l: Lesson): Int = attachments(c, l).size
+
+    fun attFile(c: Context, a: Att): File {
+        val safe = a.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
+        return File(File(c.filesDir, "hw"), a.id + "_" + safe)
+    }
+
+    private fun writeAtts(c: Context, l: Lesson, list: List<Att>) {
+        val a = JSONArray()
+        list.forEach { a.put(JSONObject().put("id", it.id).put("name", it.name).put("mime", it.mime).put("size", it.size)) }
+        val e = attPrefs(c).edit()
+        if (list.isEmpty()) e.remove(l.key) else e.putString(l.key, a.toString())
+        e.apply()
+    }
+
+    /** Копирует выбранный файл в память приложения. null — не получилось или файл больше 25 МБ. */
+    fun addAttachment(c: Context, l: Lesson, uri: Uri): Att? {
+        val cr = c.contentResolver
+        var name = "файл"
+        var size = -1L
+        cr.query(uri, null, null, null, null)?.use { cur ->
+            if (cur.moveToFirst()) {
+                val ni = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (ni >= 0) name = cur.getString(ni) ?: name
+                val si = cur.getColumnIndex(OpenableColumns.SIZE)
+                if (si >= 0 && !cur.isNull(si)) size = cur.getLong(si)
+            }
+        }
+        if (size > MAX_ATT) return null
+        val mime = cr.getType(uri)
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+            ?: "application/octet-stream"
+        val att = Att(UUID.randomUUID().toString().replace("-", ""), name, mime, size)
+        val out = attFile(c, att)
+        out.parentFile?.mkdirs()
+        val input = cr.openInputStream(uri) ?: return null
+        input.use { ins -> out.outputStream().use { os -> ins.copyTo(os) } }
+        if (out.length() > MAX_ATT) {
+            out.delete()
+            return null
+        }
+        val real = att.copy(size = out.length())
+        writeAtts(c, l, attachments(c, l) + real)
+        return real
+    }
+
+    fun removeAttachment(c: Context, l: Lesson, a: Att) {
+        attFile(c, a).delete()
+        writeAtts(c, l, attachments(c, l).filter { it.id != a.id })
+    }
+
+    // ---- свойства домашнего задания: тип (важность), срок сдачи, выполнено ----
+    private fun metaPrefs(c: Context) = c.getSharedPreferences("hwmeta", Context.MODE_PRIVATE)
+
+    fun hwMeta(c: Context, l: Lesson): HwMeta {
+        val j = metaPrefs(c).getString(l.key, null) ?: return HwMeta()
+        return try {
+            val o = JSONObject(j)
+            HwMeta(
+                HwType.values().firstOrNull { it.name == o.optString("t") } ?: HwType.NORMAL,
+                o.optString("d").takeIf { it.isNotEmpty() }?.let { LocalDate.parse(it) },
+                o.optBoolean("x"),
+            )
+        } catch (e: Exception) {
+            HwMeta()
+        }
+    }
+
+    fun setHwMeta(c: Context, l: Lesson, m: HwMeta) {
+        val o = JSONObject().put("t", m.type.name).put("x", m.done)
+        if (m.due != null) o.put("d", m.due.toString())
+        metaPrefs(c).edit().putString(l.key, o.toString()).apply()
+    }
+
+    /** Срок сдачи: заданный вручную или дата следующей пары по этому предмету. */
+    fun dueFor(c: Context, l: Lesson, m: HwMeta): LocalDate =
+        m.due ?: lessons(c).filter { it.subject == l.subject && !it.isStudy && it.date > l.date }
+            .minByOrNull { it.date }?.date ?: l.date
+
+    fun hasAnyHomework(c: Context): Boolean = hw(c).all.isNotEmpty() || attPrefs(c).all.isNotEmpty()
+
+    fun hwEntries(c: Context): List<HwEntry> {
+        val keys = hw(c).all.keys + attPrefs(c).all.keys
+        if (keys.isEmpty()) return emptyList()
+        val byKey = lessons(c).associateBy { it.key }
+        return keys.mapNotNull { k ->
+            val l = byKey[k] ?: return@mapNotNull null
+            val text = homework(c, l)
+            val n = attachmentCount(c, l)
+            if (text.isBlank() && n == 0) null else {
+                val m = hwMeta(c, l)
+                HwEntry(l, text, m, dueFor(c, l, m), n)
+            }
+        }
+    }
+
+    fun saveHomework(c: Context, l: Lesson, text: String, m: HwMeta) {
+        setHomework(c, l, text)
+        if (text.isBlank() && attachmentCount(c, l) == 0) metaPrefs(c).edit().remove(l.key).apply() else setHwMeta(c, l, m)
+    }
+
+    fun clearHomework(c: Context, l: Lesson) {
+        attachments(c, l).forEach { attFile(c, it).delete() }
+        attPrefs(c).edit().remove(l.key).apply()
+        hw(c).edit().remove(l.key).apply()
+        metaPrefs(c).edit().remove(l.key).apply()
+    }
+
     // ---- сессии ----
     private fun sess(c: Context) = c.getSharedPreferences("sessions", Context.MODE_PRIVATE)
 
@@ -191,6 +366,8 @@ object Prefs {
             s.getFloat("scale", d.scale), s.getInt("font", d.font), s.getBoolean("gradient", d.gradient),
             s.getBoolean("teacher", d.showTeacher), s.getInt("sub", d.subgroup),
             s.getBoolean("ptag", d.showPracticeTag),
+            s.getBoolean("roll", d.rollover), s.getInt("rollh", d.rolloverHour),
+            s.getBoolean("notify", d.notify), s.getInt("ndays", d.notifyDays), s.getInt("hwrem", d.hwRemind),
         )
     }
 
@@ -200,6 +377,8 @@ object Prefs {
             .putFloat("scale", l.scale).putInt("font", l.font).putBoolean("gradient", l.gradient)
             .putBoolean("teacher", l.showTeacher).putInt("sub", l.subgroup)
             .putBoolean("ptag", l.showPracticeTag)
+            .putBoolean("roll", l.rollover).putInt("rollh", l.rolloverHour)
+            .putBoolean("notify", l.notify).putInt("ndays", l.notifyDays).putInt("hwrem", l.hwRemind)
             .apply()
     }
 

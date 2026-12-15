@@ -161,3 +161,9 @@ fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
         Switch(checked = checked, onCheckedChange = onChange)
     }
 }
+
+val SHORT: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("d MMM", RU)
+val FULL_DAY: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM", RU)
+
+fun toast(c: android.content.Context, s: String) =
+    android.widget.Toast.makeText(c, s, android.widget.Toast.LENGTH_LONG).show()

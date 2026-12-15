@@ -29,7 +29,10 @@ object Refresh {
     fun scheduleNext(c: Context) {
         val now = LocalDateTime.now()
         val limit = now.plusSeconds(5)
-        val points = Store.lessons(c).flatMap { listOf(it.startDt, it.endDt) }.filter { it.isAfter(limit) }
+        val app = Prefs.app(c)
+        val roll = if (app.rollover) now.toLocalDate().atTime(app.rolloverHour, 0) else null
+        val points = (Store.lessons(c).flatMap { listOf(it.startDt, it.endDt) } + listOfNotNull(roll, Notifier.nextTrigger(c)))
+            .filter { it.isAfter(limit) }
         val midnight = now.toLocalDate().plusDays(1).atStartOfDay()
         val next = (points + midnight).min()
         val at = next.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
@@ -43,6 +46,7 @@ class UpdateReceiver : BroadcastReceiver() {
         val result = goAsync()
         CoroutineScope(Dispatchers.Default).launch {
             try {
+                Notifier.run(context)
                 Refresh.all(context)
             } finally {
                 Refresh.scheduleNext(context)

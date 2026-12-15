@@ -1,10 +1,12 @@
 package ru.schedule.app
 
+import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -16,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,11 +30,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,7 +41,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,13 +57,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -81,26 +82,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LONG).show()
-private val FULL_DAY = DateTimeFormatter.ofPattern("EEEE, d MMMM", RU)
-private val SHORT = DateTimeFormatter.ofPattern("d MMM", RU)
-private val DMY = DateTimeFormatter.ofPattern("d.M.yyyy")
-private val TIME_RE = Regex("^\\s*(\\d{1,2})[:.](\\d{2})\\s*$")
-
-private fun parseTime(s: String): LocalTime? {
-    val m = TIME_RE.find(s) ?: return null
-    val h = m.groupValues[1].toInt()
-    val mi = m.groupValues[2].toInt()
-    return if (h in 0..23 && mi in 0..59) LocalTime.of(h, mi) else null
-}
-
-private fun parseDate(s: String): LocalDate? = try {
-    LocalDate.parse(s.trim(), DMY)
-} catch (e: Exception) {
-    null
-}
-
-private data class EditorState(val lesson: Lesson, val isNew: Boolean)
+private const val TAB_SCHEDULE = 0
+private const val TAB_HOMEWORK = 1
+private const val TAB_SESSION = 2
+private const val TAB_SETTINGS = 3
 
 @Composable
 fun App() {
@@ -109,16 +94,47 @@ fun App() {
     var lessons by remember { mutableStateOf(Store.lessons(ctx)) }
     var hw by remember { mutableStateOf(Store.allHomework(ctx)) }
     var sessions by remember { mutableStateOf(Store.sessions(ctx)) }
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember { mutableIntStateOf(TAB_SCHEDULE) }
+    var hwTick by remember { mutableIntStateOf(0) }
+    var editor by remember { mutableStateOf<EditorState?>(null) }
+    var hwSheet by remember { mutableStateOf<Lesson?>(null) }
+    var update by remember { mutableStateOf<UpdateInfo?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(look.subgroup, look.showPracticeTag) { Refresh.all(ctx) }
+    fun afterChange() {
+        scope.launch {
+            Refresh.all(ctx)
+            Notifier.run(ctx)
+            Refresh.scheduleNext(ctx)
+        }
+    }
 
     fun reload() {
         lessons = Store.lessons(ctx)
-        scope.launch {
-            Refresh.all(ctx)
-            Refresh.scheduleNext(ctx)
+        hw = Store.allHomework(ctx)
+        hwTick++
+        afterChange()
+    }
+
+    LaunchedEffect(look.subgroup, look.showPracticeTag, look.rollover, look.rolloverHour) { Refresh.all(ctx); Refresh.scheduleNext(ctx) }
+    LaunchedEffect(look.notify, look.notifyDays, look.hwRemind) { Notifier.run(ctx); Refresh.scheduleNext(ctx) }
+
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        Notifier.run(ctx)
+    }
+    LaunchedEffect(look.notify) {
+        if (look.notify && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Updater.shouldAutoCheck(ctx)) {
+            val r = withContext(Dispatchers.IO) { runCatching { Updater.check(ctx) } }
+            Updater.markChecked(ctx)
+            update = r.getOrNull()
         }
     }
 
@@ -135,20 +151,23 @@ fun App() {
                 if (list.isEmpty()) {
                     toast(ctx, "В файле не найдено пар. Это расписание в нужном формате?")
                 } else {
-                    lessons = Store.lessons(ctx)
+                    reload()
                     toast(ctx, "Загружено пар: ${list.size} (${list.first().date.format(SHORT)} – ${list.last().date.format(SHORT)})")
-                    Refresh.all(ctx)
-                    Refresh.scheduleNext(ctx)
                 }
             }.onFailure { toast(ctx, "Не удалось прочитать файл: ${it.message}") }
         }
     }
     val openFile = {
-        picker.launch(arrayOf(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/octet-stream", "*/*",
-        ))
+        picker.launch(
+            arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream", "*/*"),
+        )
     }
+
+    val defaults = remember(lessons) { computeDefaults(lessons) }
+    val hasHw = remember(hwTick, lessons) { Store.hasAnyHomework(ctx) }
+    val entries = remember(hwTick, lessons) { if (hasHw) Store.hwEntries(ctx) else emptyList() }
+    val tabIds = if (hasHw) listOf(TAB_SCHEDULE, TAB_HOMEWORK, TAB_SESSION, TAB_SETTINGS) else listOf(TAB_SCHEDULE, TAB_SESSION, TAB_SETTINGS)
+    val curTab = if (tab in tabIds) tab else TAB_SCHEDULE
 
     AppTheme(look) {
         val bgColor = MaterialTheme.colorScheme.background
@@ -158,38 +177,92 @@ fun App() {
         Scaffold(
             bottomBar = {
                 NavigationBar {
-                    listOf("📅" to "Расписание", "🧩" to "Виджеты", "🎨" to "Настройки").forEachIndexed { i, (e, l) ->
-                        NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = { Text(e) }, label = { Text(l) })
+                    tabIds.forEach { id ->
+                        val (emoji, label) = when (id) {
+                            TAB_SCHEDULE -> "📅" to "Пары"
+                            TAB_HOMEWORK -> "📝" to "Домашка"
+                            TAB_SESSION -> "🎓" to "Сессия"
+                            else -> "⚙️" to "Настройки"
+                        }
+                        NavigationBarItem(selected = curTab == id, onClick = { tab = id }, icon = { Text(emoji) }, label = { Text(label, maxLines = 1) })
                     }
                 }
             },
         ) { pad ->
-            Box(Modifier.padding(pad).fillMaxSize().background(brush)) {
-                when (tab) {
-                    0 -> ScheduleScreen(
-                        lessons, hw, look, sessions, openFile,
-                        onSaveHw = { l, text ->
-                            Store.setHomework(ctx, l, text)
-                            hw = Store.allHomework(ctx)
-                            scope.launch { Refresh.all(ctx) }
-                        },
-                        onSaveLesson = { l -> Store.saveLesson(ctx, l); reload() },
-                        onDelete = { l -> Store.deleteLesson(ctx, l); reload() },
-                        onRevert = { l -> Store.revertLesson(ctx, l); reload() },
-                    )
-                    1 -> WidgetsScreen()
-                    else -> SettingsScreen(
-                        look, sessions,
-                        onChange = { look = it; Prefs.saveApp(ctx, it) },
-                        onSessions = {
-                            sessions = it
-                            Store.saveSessions(ctx, it)
-                            scope.launch { Refresh.all(ctx) }
-                        },
-                        onResetEdits = { Store.resetEdits(ctx); reload() },
-                    )
+            Column(Modifier.padding(pad).fillMaxSize().background(brush)) {
+                update?.let { u ->
+                    Card(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    ) {
+                        Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Доступна новая версия: ${u.name}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            TextButton(onClick = { Updater.openUrl(ctx, u.url) }) { Text("Скачать") }
+                            TextButton(onClick = { update = null }) { Text("✕") }
+                        }
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    when (curTab) {
+                        TAB_SCHEDULE -> ScheduleScreen(
+                            lessons, hw, look, sessions, defaults, hwTick, openFile,
+                            onOpenHomework = { hwSheet = it },
+                            onOpenEditor = { editor = it },
+                        )
+                        TAB_HOMEWORK -> HomeworkScreen(
+                            entries,
+                            onOpen = { hwSheet = it },
+                            onToggleDone = { e ->
+                                Store.setHwMeta(ctx, e.lesson, e.meta.copy(done = !e.meta.done))
+                                hwTick++
+                                afterChange()
+                            },
+                        )
+                        TAB_SESSION -> SessionScreen(
+                            lessons, sessions,
+                            onSessions = {
+                                sessions = it
+                                Store.saveSessions(ctx, it)
+                                afterChange()
+                            },
+                            onAddEvent = { editor = EditorState(newEvent(LocalDate.now()), true) },
+                            onEdit = { editor = EditorState(it, false) },
+                        )
+                        else -> SettingsScreen(
+                            look,
+                            onChange = { look = it; Prefs.saveApp(ctx, it) },
+                            onResetEdits = { Store.resetEdits(ctx); reload() },
+                        )
+                    }
                 }
             }
+        }
+
+        editor?.let { st ->
+            LessonEditor(
+                st = st,
+                defaults = defaults,
+                canRevert = !st.isNew && Store.canRevert(ctx, st.lesson),
+                onSave = { Store.saveLesson(ctx, it); reload(); editor = null },
+                onDelete = { Store.deleteLesson(ctx, st.lesson); reload(); editor = null },
+                onRevert = { Store.revertLesson(ctx, st.lesson); reload(); editor = null },
+                onDismiss = { editor = null },
+            )
+        }
+
+        hwSheet?.let { l ->
+            HomeworkSheet(
+                l = l,
+                onSave = { text, meta ->
+                    Store.saveHomework(ctx, l, text, meta)
+                    reload()
+                    hwSheet = null
+                },
+                onEditLesson = { editor = EditorState(l, false); hwSheet = null },
+                onClear = { Store.clearHomework(ctx, l); reload(); hwSheet = null },
+                onChanged = { hwTick++ },
+                onDismiss = { hwSheet = null; reload() },
+            )
         }
     }
 }
@@ -200,13 +273,12 @@ fun ScheduleScreen(
     hw: Map<String, String>,
     look: AppLook,
     sessions: List<SessionPeriod>,
+    defaults: Map<Int, Pair<LocalTime, LocalTime>>,
+    hwTick: Int,
     onImport: () -> Unit,
-    onSaveHw: (Lesson, String) -> Unit,
-    onSaveLesson: (Lesson) -> Unit,
-    onDelete: (Lesson) -> Unit,
-    onRevert: (Lesson) -> Unit,
+    onOpenHomework: (Lesson) -> Unit,
+    onOpenEditor: (EditorState) -> Unit,
 ) {
-    val ctx = LocalContext.current
     var now by remember { mutableStateOf(LocalDateTime.now()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -216,21 +288,6 @@ fun ScheduleScreen(
     }
     val today = now.toLocalDate()
     var selected by remember { mutableStateOf(LocalDate.now()) }
-    var editing by remember { mutableStateOf<Lesson?>(null) }
-    var editor by remember { mutableStateOf<EditorState?>(null) }
-
-    // Типичное время каждой пары (по уже загруженным данным) — для автозаполнения при добавлении
-    val defaults: Map<Int, Pair<LocalTime, LocalTime>> = remember(lessons) {
-        lessons.groupBy { it.num }.mapNotNull { (n, list) ->
-            val best = list.groupingBy { it.start to it.end }.eachCount().maxByOrNull { it.value }?.key
-            if (best != null) n to best else null
-        }.toMap()
-    }
-    fun newLessonFor(d: LocalDate, dayList: List<Lesson>): Lesson {
-        val n = (dayList.maxOfOrNull { it.num } ?: 0) + 1
-        val t = defaults[n] ?: (LocalTime.of(8, 30) to LocalTime.of(10, 0))
-        return Lesson(d, n, t.first, t.second, "", "практика", "", "", "")
-    }
 
     if (lessons.isEmpty()) {
         Column(
@@ -250,134 +307,106 @@ fun ScheduleScreen(
             Spacer(Modifier.height(20.dp))
             Button(onClick = onImport) { Text("Загрузить расписание") }
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = { editor = EditorState(newLessonFor(today, emptyList()), true) }) {
+            OutlinedButton(onClick = { onOpenEditor(EditorState(newLessonFor(defaults, today, emptyList()), true)) }) {
                 Text("Добавить пару вручную")
             }
         }
-    } else {
-        val visibleAll = remember(lessons, look.subgroup) { lessons.filter { it.visible(look.subgroup) } }
-        val lessonDates = remember(visibleAll) { visibleAll.map { it.date }.toSet() }
-        val dayTag: Map<LocalDate, Tag> = remember(visibleAll) {
-            visibleAll.filter { it.tag.loud }.groupBy { it.date }
-                .mapValues { (_, v) -> v.map { it.tag }.maxByOrNull { it.ordinal } ?: Tag.NORMAL }
-        }
-        val first = minOf(lessons.first().date, today)
-        val last = maxOf(lessons.last().date, today)
-        val days = remember(first, last) {
-            generateSequence(first) { it.plusDays(1) }.takeWhile { !it.isAfter(last) }.toList()
-        }
-        val listState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, days.indexOf(today) - 2))
-        val dayLessons = visibleAll.filter { it.date == selected }
-        val next = if (selected == today) dayLessons.firstOrNull { it.startDt > now } else null
-        val session = sessions.firstOrNull { !selected.isBefore(it.start) && !selected.isAfter(it.end) }
-
-        Column(Modifier.fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    val title = when (selected) {
-                        today -> "Сегодня"
-                        today.plusDays(1) -> "Завтра"
-                        today.minusDays(1) -> "Вчера"
-                        else -> selected.format(DateTimeFormatter.ofPattern("EEEE", RU)).replaceFirstChar { it.uppercase() }
-                    }
-                    Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                    Text(selected.format(FULL_DAY), style = MaterialTheme.typography.bodyMedium)
-                }
-                TextButton(onClick = { editor = EditorState(newLessonFor(selected, dayLessons), true) }) { Text("＋ Пара") }
-                TextButton(onClick = onImport) { Text("📄 Файл") }
-            }
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = selected == today, onClick = { selected = today }, label = { Text("Сегодня") })
-                FilterChip(selected = selected == today.plusDays(1), onClick = { selected = today.plusDays(1) }, label = { Text("Завтра") })
-            }
-            LazyRow(state = listState, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp)) {
-                items(days) { d ->
-                    DayChip(
-                        d, d == selected, d == today, d in lessonDates, dayTag[d],
-                        sessions.any { !d.isBefore(it.start) && !d.isAfter(it.end) },
-                    ) { selected = d }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (session != null) {
-                    item {
-                        Card(
-                            Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-                        ) {
-                            Text(
-                                "🎓 ${session.title.ifBlank { "Сессия" }} · до ${session.end.format(SHORT)}",
-                                Modifier.padding(14.dp),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
-                if (dayLessons.isEmpty()) {
-                    item {
-                        Card(Modifier.fillMaxWidth()) {
-                            Text("Пар нет 🎉", Modifier.padding(20.dp), style = MaterialTheme.typography.titleMedium)
-                        }
-                    }
-                }
-                items(dayLessons) { l ->
-                    val state = when {
-                        selected != today -> 0
-                        now >= l.startDt && now < l.endDt -> 1
-                        l == next -> 2
-                        now >= l.endDt -> 3
-                        else -> 0
-                    }
-                    LessonCard(
-                        l, state, now, hw[l.key].orEmpty(), look.showTeacher, look.showPracticeTag,
-                        Store.isEdited(ctx, l),
-                    ) { editing = l }
-                }
-            }
-        }
+        return
     }
 
-    editing?.let { l ->
-        var text by remember(l) { mutableStateOf(hw[l.key].orEmpty()) }
-        AlertDialog(
-            onDismissRequest = { editing = null },
-            title = { Text(l.subject) },
-            text = {
-                Column {
-                    Text("${l.date.format(SHORT)} · ${l.num} пара · ${l.start}", style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = text, onValueChange = { text = it },
-                        label = { Text("Домашнее задание") }, minLines = 3,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    TextButton(onClick = { editor = EditorState(l, false); editing = null }) { Text("✎ Изменить пару") }
-                }
-            },
-            confirmButton = { TextButton(onClick = { onSaveHw(l, text); editing = null }) { Text("Сохранить") } },
-            dismissButton = { TextButton(onClick = { editing = null }) { Text("Отмена") } },
-        )
+    // «День самоподготовки» — это не пара
+    val visibleAll = remember(lessons, look.subgroup) { lessons.filter { it.visible(look.subgroup) && !it.isStudy } }
+    val studyDays = remember(lessons) { lessons.filter { it.isStudy }.map { it.date }.toSet() }
+    val lessonDates = remember(visibleAll) { visibleAll.map { it.date }.toSet() }
+    val dayTag: Map<LocalDate, Tag> = remember(visibleAll) {
+        visibleAll.filter { it.tag.loud }.groupBy { it.date }
+            .mapValues { (_, v) -> v.map { it.tag }.maxByOrNull { it.ordinal } ?: Tag.NORMAL }
     }
+    val first = minOf(lessons.first().date, today)
+    val last = maxOf(lessons.last().date, today)
+    val days = remember(first, last) {
+        generateSequence(first) { it.plusDays(1) }.takeWhile { !it.isAfter(last) }.toList()
+    }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, days.indexOf(today) - 2))
+    val dayLessons = visibleAll.filter { it.date == selected }
+    val next = if (selected == today) dayLessons.firstOrNull { it.startDt > now } else null
+    val session = sessions.firstOrNull { !selected.isBefore(it.start) && !selected.isAfter(it.end) }
 
-    editor?.let { st ->
-        LessonEditor(
-            st = st,
-            defaults = defaults,
-            canRevert = !st.isNew && Store.canRevert(ctx, st.lesson),
-            onSave = { onSaveLesson(it); editor = null },
-            onDelete = { onDelete(st.lesson); editor = null },
-            onRevert = { onRevert(st.lesson); editor = null },
-            onDismiss = { editor = null },
-        )
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                val title = when (selected) {
+                    today -> "Сегодня"
+                    today.plusDays(1) -> "Завтра"
+                    today.minusDays(1) -> "Вчера"
+                    else -> selected.format(DateTimeFormatter.ofPattern("EEEE", RU)).replaceFirstChar { it.uppercase() }
+                }
+                Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                Text(selected.format(FULL_DAY), style = MaterialTheme.typography.bodyMedium)
+            }
+            TextButton(onClick = { onOpenEditor(EditorState(newLessonFor(defaults, selected, dayLessons), true)) }) { Text("＋ Пара") }
+            TextButton(onClick = onImport) { Text("📄 Файл") }
+        }
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = selected == today, onClick = { selected = today }, label = { Text("Сегодня") })
+            FilterChip(selected = selected == today.plusDays(1), onClick = { selected = today.plusDays(1) }, label = { Text("Завтра") })
+        }
+        LazyRow(state = listState, contentPadding = PaddingValues(horizontal = 16.dp)) {
+            items(days) { d ->
+                DayChip(
+                    d, d == selected, d == today, d in lessonDates, dayTag[d],
+                    sessions.any { !d.isBefore(it.start) && !d.isAfter(it.end) },
+                ) { selected = d }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (session != null) {
+                item {
+                    Card(
+                        Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                    ) {
+                        Text(
+                            "🎓 ${session.title.ifBlank { "Сессия" }} · до ${session.end.format(SHORT)}",
+                            Modifier.padding(14.dp),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            if (dayLessons.isEmpty()) {
+                item {
+                    Card(Modifier.fillMaxWidth()) {
+                        Text(
+                            if (selected in studyDays) "Пар нет · день самоподготовки" else "Пар нет 🎉",
+                            Modifier.padding(20.dp), style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                }
+            }
+            items(dayLessons) { l ->
+                val state = when {
+                    selected != today -> 0
+                    now >= l.startDt && now < l.endDt -> 1
+                    l == next -> 2
+                    now >= l.endDt -> 3
+                    else -> 0
+                }
+                LessonCard(
+                    l, state, now, hw[l.key].orEmpty(), hwTick, look.showTeacher, look.showPracticeTag,
+                    Store.isEdited(LocalContext.current, l),
+                ) { onOpenHomework(l) }
+            }
+        }
     }
 }
 
@@ -418,21 +447,27 @@ private fun DayChip(
 /** state: 0 обычная, 1 идёт сейчас, 2 следующая, 3 уже прошла */
 @Composable
 private fun LessonCard(
-    l: Lesson, state: Int, now: LocalDateTime, hw: String,
+    l: Lesson, state: Int, now: LocalDateTime, hw: String, hwTick: Int,
     showTeacher: Boolean, showPracticeTag: Boolean, edited: Boolean, onClick: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     val cs = MaterialTheme.colorScheme
     val tag = l.tag
     val tagColor = Color(tag.color)
+    val practiceOn = tag == Tag.PRACTICE && showPracticeTag
     val showTag = tag != Tag.NORMAL && (tag != Tag.PRACTICE || showPracticeTag)
+    val attCount = remember(l, hwTick) { Store.attachmentCount(ctx, l) }
+    val hwType = remember(l, hwTick) { Store.hwMeta(ctx, l).type }
     val container = when {
         state == 1 -> cs.primaryContainer
         tag.loud -> tagColor.copy(alpha = 0.14f).compositeOver(cs.surfaceVariant)
+        practiceOn -> tagColor.copy(alpha = 0.14f).compositeOver(cs.surfaceVariant)
         else -> cs.surfaceVariant.copy(alpha = 0.7f)
     }
     val border = when {
         state == 1 -> BorderStroke(2.dp, cs.primary)
         tag.loud -> BorderStroke(2.dp, tagColor)
+        practiceOn -> BorderStroke(1.dp, tagColor.copy(alpha = 0.75f))
         else -> null
     }
     Card(
@@ -443,7 +478,7 @@ private fun LessonCard(
     ) {
         Row(Modifier.padding(14.dp)) {
             Column(Modifier.width(64.dp)) {
-                Text("${l.num}", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = cs.primary)
+                Text(if (l.num > 0) "${l.num}" else "🎓", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = cs.primary)
                 Text(l.start.toString(), style = MaterialTheme.typography.labelMedium)
                 Text(l.end.toString(), style = MaterialTheme.typography.labelMedium)
             }
@@ -460,10 +495,7 @@ private fun LessonCard(
                 }
                 if (showTag) {
                     Text(
-                        tag.label,
-                        color = tagColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
+                        tag.label, color = tagColor, fontSize = 11.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .padding(vertical = 2.dp)
                             .clip(RoundedCornerShape(6.dp))
@@ -479,116 +511,18 @@ private fun LessonCard(
                 if (line.isNotBlank()) Text(line, style = MaterialTheme.typography.bodyMedium)
                 if (showTeacher && l.teacher.isNotBlank()) Text(l.teacher, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(4.dp))
-                if (hw.isNotBlank()) {
-                    Text("📝 $hw", style = MaterialTheme.typography.bodyMedium, color = cs.primary)
+                if (hw.isNotBlank() || attCount > 0) {
+                    Text(
+                        (if (hw.isNotBlank()) "📝 $hw" else "📝 домашнее задание") + if (attCount > 0) "  📎$attCount" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(hwType.color),
+                    )
                 } else {
                     Text("＋ домашнее задание", style = MaterialTheme.typography.labelSmall, color = cs.outline)
                 }
             }
         }
     }
-}
-
-@Composable
-private fun LessonEditor(
-    st: EditorState,
-    defaults: Map<Int, Pair<LocalTime, LocalTime>>,
-    canRevert: Boolean,
-    onSave: (Lesson) -> Unit,
-    onDelete: () -> Unit,
-    onRevert: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val l = st.lesson
-    var subject by remember { mutableStateOf(l.subject) }
-    var kind by remember { mutableStateOf(l.kind) }
-    var teacher by remember { mutableStateOf(l.teacher) }
-    var room by remember { mutableStateOf(l.room) }
-    var num by remember { mutableStateOf(l.num.toString()) }
-    var start by remember { mutableStateOf(l.start.toString()) }
-    var end by remember { mutableStateOf(l.end.toString()) }
-    var date by remember { mutableStateOf(l.date.format(DMY)) }
-    var mark by remember { mutableStateOf(l.mark) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var confirmDelete by remember { mutableStateOf(false) }
-
-    fun save() {
-        val d = parseDate(date)
-        val s = parseTime(start)
-        val e = parseTime(end)
-        val n = num.trim().toIntOrNull()
-        val msg: String? = when {
-            subject.isBlank() -> "Укажите предмет"
-            d == null -> "Дата в формате 08.12.2026"
-            n == null || n !in 1..12 -> "Номер пары — от 1 до 12"
-            s == null || e == null -> "Время в формате 08:30"
-            !s.isBefore(e) -> "Начало должно быть раньше конца"
-            else -> null
-        }
-        if (msg != null) {
-            error = msg
-        } else {
-            onSave(
-                l.copy(
-                    date = d!!, num = n!!, start = s!!, end = e!!,
-                    subject = subject.trim(), kind = kind.trim(), teacher = teacher.trim(), room = room.trim(),
-                    mark = mark,
-                    id = if (st.isNew) Store.newId() else l.key,
-                ),
-            )
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (st.isNew) "Новая пара" else "Изменить пару") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                OutlinedTextField(subject, { subject = it }, label = { Text("Предмет") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(date, { date = it }, label = { Text("Дата (08.12.2026)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Text("Номер пары", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (i in 1..8) {
-                        FilterChip(
-                            selected = num == i.toString(),
-                            onClick = {
-                                num = i.toString()
-                                defaults[i]?.let { start = it.first.toString(); end = it.second.toString() }
-                            },
-                            label = { Text("$i") },
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(start, { start = it }, label = { Text("Начало") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(end, { end = it }, label = { Text("Конец") }, singleLine = true, modifier = Modifier.weight(1f))
-                }
-                OutlinedTextField(kind, { kind = it }, label = { Text("Вид занятия (практика, лекция…)") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(teacher, { teacher = it }, label = { Text("Преподаватель") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(room, { room = it }, label = { Text("Аудитория") }, modifier = Modifier.fillMaxWidth())
-                Text("Выделение", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        "Авто" to "", "Обычная" to "NORMAL", "Практика" to "PRACTICE",
-                        "Зачёт" to "CREDIT", "Диф. зачёт" to "DIFF", "Экзамен" to "EXAM",
-                    ).forEach { (label, value) ->
-                        FilterChip(selected = mark == value, onClick = { mark = value }, label = { Text(label) })
-                    }
-                }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp)) }
-                if (!st.isNew) {
-                    Row {
-                        TextButton(onClick = { if (confirmDelete) onDelete() else confirmDelete = true }) {
-                            Text(if (confirmDelete) "Точно удалить?" else "🗑 Удалить", color = MaterialTheme.colorScheme.error)
-                        }
-                        if (canRevert) TextButton(onClick = onRevert) { Text("↩ Как в файле") }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { save() }) { Text("Сохранить") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
-    )
 }
 
 private fun pin(ctx: Context, cls: Class<*>) {
@@ -601,49 +535,56 @@ private fun pin(ctx: Context, cls: Class<*>) {
 }
 
 @Composable
-fun WidgetsScreen() {
-    val ctx = LocalContext.current
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Виджеты", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Text(
-            "После добавления откроется настройка: цвет, прозрачность («стекло»), скругление, размер текста. " +
-                "Изменить потом — долгое нажатие на виджете.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        listOf(
-            Triple("Сейчас и дальше", "Какая пара идёт, до скольки, что потом", NowReceiver::class.java),
-            Triple("Сегодня", "Весь список пар на сегодня", TodayReceiver::class.java),
-            Triple("Завтра", "Весь список пар на завтра", TomorrowReceiver::class.java),
-        ).forEach { (title, desc, cls) ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(desc, style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { pin(ctx, cls) }) { Text("Добавить на экран") }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun SettingsScreen(
     look: AppLook,
-    sessions: List<SessionPeriod>,
     onChange: (AppLook) -> Unit,
-    onSessions: (List<SessionPeriod>) -> Unit,
     onResetEdits: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    var sTitle by remember { mutableStateOf("Зимняя сессия") }
-    var sFrom by remember { mutableStateOf("") }
-    var sTo by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     var confirmReset by remember { mutableStateOf(false) }
+    var showDir by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var info by remember { mutableStateOf<UpdateInfo?>(null) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        Text("Оформление", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
+        Text("Настройки", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+
+        Spacer(Modifier.height(12.dp))
+        Text("Виджеты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            "После добавления откроется настройка: цвет, прозрачность («стекло»), скругление, размер текста. " +
+                "Изменить потом — долгое нажатие на виджете.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { pin(ctx, NowReceiver::class.java) }) { Text("Сейчас") }
+            OutlinedButton(onClick = { pin(ctx, TodayReceiver::class.java) }) { Text("Сегодня") }
+            OutlinedButton(onClick = { pin(ctx, TomorrowReceiver::class.java) }) { Text("Завтра") }
+        }
+        SwitchRow("Вечером показывать расписание на завтра", look.rollover) { onChange(look.copy(rollover = it)) }
+        if (look.rollover) {
+            SliderRow("Время переключения", look.rolloverHour.toFloat(), 15f..23f, "${look.rolloverHour}:00") {
+                onChange(look.copy(rolloverHour = it.toInt()))
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text("Уведомления", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        SwitchRow("Напоминать о зачётах, сессии и сроках ДЗ", look.notify) { onChange(look.copy(notify = it)) }
+        if (look.notify) {
+            SliderRow("О зачётах, экзаменах и сессии — за", look.notifyDays.toFloat(), 1f..30f, "${look.notifyDays} дн.") {
+                onChange(look.copy(notifyDays = it.toInt()))
+            }
+            SliderRow(
+                "О сдаче домашнего задания — за", look.hwRemind.toFloat(), 0f..7f,
+                if (look.hwRemind == 0) "не напоминать" else "${look.hwRemind} дн.",
+            ) { onChange(look.copy(hwRemind = it.toInt())) }
+            Text("Уведомления приходят в 9:00.", style = MaterialTheme.typography.bodySmall)
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text("Оформление", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         Text("Тема", style = MaterialTheme.typography.labelLarge)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Системная", "Светлая", "Тёмная").forEachIndexed { i, s ->
@@ -662,7 +603,7 @@ fun SettingsScreen(
         Spacer(Modifier.height(8.dp))
         SwitchRow("Градиентный фон", look.gradient) { onChange(look.copy(gradient = it)) }
         SwitchRow("Показывать преподавателя", look.showTeacher) { onChange(look.copy(showTeacher = it)) }
-        SwitchRow("Метка «ПРАКТИКА» на парах", look.showPracticeTag) { onChange(look.copy(showPracticeTag = it)) }
+        SwitchRow("Выделять практики (цвет и метка)", look.showPracticeTag) { onChange(look.copy(showPracticeTag = it)) }
         Text(
             "Зачёты, диф. зачёты и экзамены выделяются всегда: цветной рамкой в приложении и цветом в виджетах.",
             style = MaterialTheme.typography.bodySmall,
@@ -675,51 +616,49 @@ fun SettingsScreen(
             }
         }
 
-        Spacer(Modifier.height(20.dp))
-        Text("Сессии", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text(
-            "Дни сессии подсвечиваются в ленте дат, в расписании появляется плашка, а в виджетах — пометка «сессия».",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        sessions.forEach { p ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "🎓 ${p.title.ifBlank { "Сессия" }}: ${p.start.format(DMY)} – ${p.end.format(DMY)}",
-                    Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-                )
-                TextButton(onClick = { onSessions(sessions - p) }) { Text("✕") }
-            }
-        }
-        OutlinedTextField(sTitle, { sTitle = it }, label = { Text("Название") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(sFrom, { sFrom = it }, label = { Text("С (08.01.2027)") }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(sTo, { sTo = it }, label = { Text("По") }, singleLine = true, modifier = Modifier.weight(1f))
-        }
-        OutlinedButton(
-            onClick = {
-                val a = parseDate(sFrom)
-                val b = parseDate(sTo)
-                if (a == null || b == null || b.isBefore(a)) {
-                    toast(ctx, "Даты в формате 08.01.2027, конец не раньше начала")
-                } else {
-                    onSessions((sessions + SessionPeriod(a, b, sTitle.trim())).sortedBy { it.start })
-                    sFrom = ""
-                    sTo = ""
-                }
-            },
-            modifier = Modifier.padding(top = 8.dp),
-        ) { Text("＋ Добавить сессию") }
-
-        Spacer(Modifier.height(20.dp))
-        Text("Правки расписания", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(16.dp))
+        Text("Расписание", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        OutlinedButton(onClick = { showDir = true }) { Text("📚 Предметы и преподаватели") }
         Text(
             "Ваши изменения и добавленные пары сохраняются при загрузке нового файла.",
             style = MaterialTheme.typography.bodySmall,
         )
         OutlinedButton(
             onClick = { if (confirmReset) { onResetEdits(); confirmReset = false } else confirmReset = true },
-            modifier = Modifier.padding(top = 8.dp),
+            modifier = Modifier.padding(top = 4.dp),
         ) { Text(if (confirmReset) "Точно сбросить все правки?" else "Сбросить все мои правки") }
+
+        Spacer(Modifier.height(16.dp))
+        Text("Обновления", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+            "Установлена версия ${Updater.installedName(ctx)} (сборка ${Updater.installedCode(ctx)}). " +
+                "Новая версия ставится поверх, данные сохраняются.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(
+            onClick = {
+                status = "Проверяю…"
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) { runCatching { Updater.check(ctx) } }
+                    r.onSuccess {
+                        info = it
+                        status = if (it == null) "У вас последняя версия" else "Доступна версия ${it.name}"
+                    }.onFailure { status = "Не удалось проверить: ${it.message}" }
+                }
+            },
+            modifier = Modifier.padding(top = 4.dp),
+        ) { Text("Проверить обновления") }
+        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodyMedium)
+        info?.let { u -> Button(onClick = { Updater.openUrl(ctx, u.url) }) { Text("Скачать и установить") } }
+
+        Spacer(Modifier.height(16.dp))
+        Text("Автор", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        OutlinedButton(
+            onClick = { Updater.openUrl(ctx, "https://github.com/W0nez/raspisanie") },
+            modifier = Modifier.padding(top = 4.dp),
+        ) { Text("GitHub — W0nez/raspisanie") }
         Spacer(Modifier.height(24.dp))
     }
+
+    if (showDir) DirectoryDialog(Store.directory(ctx), null) { showDir = false }
 }
